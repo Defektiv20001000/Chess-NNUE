@@ -26,18 +26,6 @@ public class UciHandler
 
             switch (tokens[0])
             {
-                case "positions":
-                    string epdFile = Path.Combine(AppContext.BaseDirectory, "positions.epd");
-                    var posTrainer = new SelfPlayTrainer(_board.Net!, _weightsPath);
-                    posTrainer.TrainOnPositions(epdFile, searchDepth: 5, epochs: 2, learningRate: 0.0002f);
-                    return;
-
-                case "train":
-                    string epdOpening = Path.Combine(AppContext.BaseDirectory, "positions.epd");
-                    var trainer = new SelfPlayTrainer(_board.Net!, _weightsPath);
-                    trainer.RunTraining(totalGames: 5000, searchDepth: 5, learningRate: 0.0002f, epdPath: epdOpening);
-                    return;
-
                 case "improve":
                     string epdImprove = Path.Combine(AppContext.BaseDirectory, "positions.epd");
                     var hybridTrainer = new SelfPlayTrainer(_board.Net!, _weightsPath);

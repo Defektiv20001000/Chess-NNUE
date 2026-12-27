@@ -14,11 +14,11 @@ public class NeuralNet
     private const int MaxStackDepth = 1024; // Было 256 — теперь не переполнится в длинных партиях + QSearch
 
     // Константы квантования:
-    // Scale1 = 128 гарантирует, что clamped * clamped <= 16384 (не переполняет signed short 32767!)
-    // Scale2 = 128 повышает точность весов W2 и W3 в 2 раза при том же итоговом сдвиге >> 14
+    // Scale1 = 128 гарантирует, что clamped * clamped <= 16384 (не переполняет signed short 32767)
+    // Scale2 = 256 сохраняет высокую точность весов W2 и W3 при итоговом сдвиге >> 15
     private const int Scale1 = 128; // 1.0f -> 128 (сдвиг >> 7)
     private const int Shift1 = 7;
-    private const int Scale2 = 256; // 1.0f -> 128 (сдвиг >> 7)
+    private const int Scale2 = 256; // 1.0f -> 256 (сдвиг >> 8)
     private const int Shift2 = 8;
 
 
@@ -109,23 +109,21 @@ public class NeuralNet
 
     public void QuantizeWeights()
     {
-        for (int i = 0; i < W1.Length; i++)
-            _w1Q[i] = (short)Math.Clamp(MathF.Round(W1[i] * Scale1), -32000f, 32000f);
+        QuantizeToShort(W1, _w1Q, Scale1);
+        QuantizeToShort(B1, _b1Q, Scale1);
+        QuantizeToShort(W2, _w2Q, Scale2);
+        QuantizeToShort(W3, _w3Q, Scale2);
 
-        for (int j = 0; j < Hidden1Size; j++)
-            _b1Q[j] = (short)Math.Clamp(MathF.Round(B1[j] * Scale1), -32000f, 32000f);
-
-        for (int i = 0; i < W2.Length; i++)
-            _w2Q[i] = (short)Math.Clamp(MathF.Round(W2[i] * Scale2), -32000f, 32000f);
-
-        // Смещения B2 сразу переводим в масштаб произведений (Scale1 * Scale2)
         for (int k = 0; k < Hidden2Size; k++)
             _b2Q[k] = (int)MathF.Round(B2[k] * (Scale1 * Scale2));
 
-        for (int k = 0; k < Hidden2Size; k++)
-            _w3Q[k] = (short)Math.Clamp(MathF.Round(W3[k] * Scale2), -32000f, 32000f);
-
         _b3Q[0] = (int)MathF.Round(B3[0] * (Scale1 * Scale2));
+    }
+
+    private static void QuantizeToShort(float[] src, short[] dst, float scale)
+    {
+        for (int i = 0; i < src.Length; i++)
+            dst[i] = (short)Math.Clamp(MathF.Round(src[i] * scale), -32000f, 32000f);
     }
 
     public void InitializeRandomWeights(int seed = 42)
@@ -246,27 +244,8 @@ public class NeuralNet
         ReadOnlySpan<short> accThem = _accStack.AsSpan(baseOffset + (isWhiteTurn ? Hidden1Size : 0), Hidden1Size);
 
         Span<short> h1Act = stackalloc short[CombinedH1Size];
-        Span<Vector<short>> vH1Span = MemoryMarshal.Cast<short, Vector<short>>(h1Act);
-
-        var vZero = Vector<short>.Zero;
-        var vOne = new Vector<short>(Scale1); // 256
-        int halfVecs = Hidden1Size / Vector<short>.Count; // 256 / 16 = 16 векторов на AVX2
-
-        // 1. Первая половина (0..255) = НАШИ фигуры: SCReLU -> clamp(x, 0, 256)^2 >> 8
-        ReadOnlySpan<Vector<short>> vUsSpan = MemoryMarshal.Cast<short, Vector<short>>(accUs);
-        for (int v = 0; v < halfVecs; v++)
-        {
-            var clamped = Vector.Min(Vector.Max(vUsSpan[v], vZero), vOne);
-            vH1Span[v] = Vector.ShiftRightArithmetic(clamped * clamped, Shift1);
-        }
-
-        // 2. Вторая половина (256..511) = Фигуры СОПЕРНИКА: SCReLU
-        ReadOnlySpan<Vector<short>> vThemSpan = MemoryMarshal.Cast<short, Vector<short>>(accThem);
-        for (int v = 0; v < halfVecs; v++)
-        {
-            var clamped = Vector.Min(Vector.Max(vThemSpan[v], vZero), vOne);
-            vH1Span[halfVecs + v] = Vector.ShiftRightArithmetic(clamped * clamped, Shift1);
-        }
+        ApplyScReluQ(accUs, h1Act.Slice(0, Hidden1Size));
+        ApplyScReluQ(accThem, h1Act.Slice(Hidden1Size, Hidden1Size));
 
         // 3. Второй скрытый слой (512 -> 32) с SCReLU -> выходной слой (32 -> 1)
         int sumOut = _b3Q[0];
@@ -310,6 +289,21 @@ public class NeuralNet
         int cp = (sumOut * 400) >> (Shift1 + Shift2);
         return Math.Clamp(cp, -15000, 15000);
     }
+    private static void ApplyScReluQ(ReadOnlySpan<short> src, Span<short> dst)
+    {
+        ReadOnlySpan<Vector<short>> vSrc = MemoryMarshal.Cast<short, Vector<short>>(src);
+        Span<Vector<short>> vDst = MemoryMarshal.Cast<short, Vector<short>>(dst);
+
+        var vZero = Vector<short>.Zero;
+        var vOne = new Vector<short>(Scale1);
+
+        for (int v = 0; v < vSrc.Length; v++)
+        {
+            var clamped = Vector.Min(Vector.Max(vSrc[v], vZero), vOne);
+            vDst[v] = Vector.ShiftRightArithmetic(clamped * clamped, Shift1);
+        }
+    }
+
     private static void UpdateAdam(float[] weights, int wIdx, float[] m, float[] v, int adamIdx, float grad, float lr, float beta1Corr, float beta2Corr)
     {
         const float beta1 = 0.9f;
@@ -415,41 +409,24 @@ public class NeuralNet
         _adamStep++;
         float beta1Corr = 1.0f - MathF.Pow(0.9f, _adamStep);
         float beta2Corr = 1.0f - MathF.Pow(0.999f, _adamStep);
-        // Обновляем W1 (пропускаем признаки с нулевым градиентом в текущем батче)
-        for (int i = 0; i < W1.Length; i++)
-        {
-            float g = _gradBuffer[OffW1 + i];
-            if (g != 0f)
-                UpdateAdam(W1, i, _adamM, _adamV, OffW1 + i, g * invBatch, learningRate, beta1Corr, beta2Corr);
-        }
-        for (int j = 0; j < Hidden1Size; j++)
-        {
-            float g = _gradBuffer[OffB1 + j];
-            if (g != 0f)
-                UpdateAdam(B1, j, _adamM, _adamV, OffB1 + j, g * invBatch, learningRate, beta1Corr, beta2Corr);
-        }
-        for (int i = 0; i < W2.Length; i++)
-        {
-            float g = _gradBuffer[OffW2 + i];
-            if (g != 0f)
-                UpdateAdam(W2, i, _adamM, _adamV, OffW2 + i, g * invBatch, learningRate, beta1Corr, beta2Corr);
-        }
-        for (int k = 0; k < Hidden2Size; k++)
-        {
-            float g = _gradBuffer[OffB2 + k];
-            if (g != 0f)
-                UpdateAdam(B2, k, _adamM, _adamV, OffB2 + k, g * invBatch, learningRate, beta1Corr, beta2Corr);
-        }
-        for (int k = 0; k < Hidden2Size; k++)
-        {
-            float g = _gradBuffer[OffW3 + k];
-            if (g != 0f)
-                UpdateAdam(W3, k, _adamM, _adamV, OffW3 + k, g * invBatch, learningRate, beta1Corr, beta2Corr);
-        }
+        ApplyAdamLayer(W1, OffW1, invBatch, learningRate, beta1Corr, beta2Corr);
+        ApplyAdamLayer(B1, OffB1, invBatch, learningRate, beta1Corr, beta2Corr);
+        ApplyAdamLayer(W2, OffW2, invBatch, learningRate, beta1Corr, beta2Corr);
+        ApplyAdamLayer(B2, OffB2, invBatch, learningRate, beta1Corr, beta2Corr);
+        ApplyAdamLayer(W3, OffW3, invBatch, learningRate, beta1Corr, beta2Corr);
         UpdateAdam(B3, 0, _adamM, _adamV, OffB3, _gradBuffer[OffB3] * invBatch, learningRate, beta1Corr, beta2Corr);
         // Обновляем квантованные веса 1 раз после шага батча (воркеры сразу увидят их со следующего хода/партии)
         QuantizeWeights();
         return (float)(batchLoss * invBatch);
+    }
+    private void ApplyAdamLayer(float[] weights, int offset, float invBatch, float lr, float beta1Corr, float beta2Corr)
+    {
+        for (int i = 0; i < weights.Length; i++)
+        {
+            float g = _gradBuffer[offset + i];
+            if (g != 0f)
+                UpdateAdam(weights, i, _adamM, _adamV, offset + i, g * invBatch, lr, beta1Corr, beta2Corr);
+        }
     }
     public float TrainStep(int[] usFeatures, int[] themFeatures, float targetStm, float learningRate)
     {

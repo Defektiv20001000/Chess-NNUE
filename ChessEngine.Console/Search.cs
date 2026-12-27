@@ -89,12 +89,8 @@ public class Search
 
     private int Negamax(int depth, int ply, int alpha, int beta, bool allowNull = true)
     {
-        bool isPv = (beta - alpha) > 1;
-        if (Nodes >= _nodeLimit || ((++Nodes & 2047) == 0 && _timer.ElapsedMilliseconds >= _timeLimitMs))
-        {
-            _stopSearch = true;
+        if (CheckLimits())
             return 0;
-        }
 
         if (ply >= MaxPly)
             return _board.Net!.Evaluate(_board.IsWhiteTurn);
@@ -102,6 +98,7 @@ public class Search
         if (ply > 0 && _board.IsDraw())
             return 0;
 
+        bool isPv = (beta - alpha) > 1;
         bool isRoot = (ply == 0);
         bool inCheck = _board.IsInCheck(_board.IsWhiteTurn);
 
@@ -168,25 +165,20 @@ public class Search
         {
             Move move = moves[i];
 
-            bool isCapture = move.Flag == MoveFlag.EnPassant || _board.Squares[move.To] != Piece.None;
+            bool isCapture = IsCaptureMove(move);
             bool isPromotion = move.Flag == MoveFlag.Promotion;
             bool isQuietMove = !isCapture && !isPromotion && !move.Equals(ttMove);
 
             if (ply > 0 && !isPv && !inCheck && isQuietMove && bestScore > -MateScore + 100)
-            {
-                // Мягкий Late Move Pruning: отбрасываем только глубокий хвост тихих ходов
                 if (depth <= 3 && movesSearched >= (8 + 2 * depth * depth))
                     continue;
-            }
 
             _board.MakeMove(move);
             movesSearched++;
 
             int score;
             if (i == 0 || isRoot)
-            {
                 score = -Negamax(depth - 1, ply + 1, -beta, -alpha);
-            }
             else
             {
                 // 4. Late Move Reductions (LMR) с учётом таблицы истории
@@ -227,15 +219,7 @@ public class Search
                 if (alpha >= beta)
                 {
                     if (!isCapture && !isPromotion && ply < MaxPly)
-                    {
-                        if (!move.Equals(_killers[ply, 0]))
-                        {
-                            _killers[ply, 1] = _killers[ply, 0];
-                            _killers[ply, 0] = move;
-                        }
-                        int bonus = depth * depth;
-                        _history[move.From, move.To] += bonus - _history[move.From, move.To] * Math.Abs(bonus) / 16384;
-                    }
+                        UpdateCutoffs(move, ply, depth);
                     break;
                 }
             }
@@ -252,11 +236,8 @@ public class Search
 
     private int Quiescence(int ply, int alpha, int beta)
     {
-        if (Nodes >= _nodeLimit || ((++Nodes & 2047) == 0 && _timer.ElapsedMilliseconds >= _timeLimitMs))
-        {
-            _stopSearch = true;
+        if (CheckLimits())
             return 0;
-        }
 
         if (ply >= MaxPly)
             return _board.Net!.Evaluate(_board.IsWhiteTurn);
@@ -343,32 +324,21 @@ public class Search
         {
             Move m = moves[i];
             if (m.Equals(ttMove))
-            {
                 scores[i] = 1_000_000;
-            }
-            else if (_board.Squares[m.To] != Piece.None || m.Flag == MoveFlag.EnPassant)
+            else if (IsCaptureMove(m))
             {
                 int victim = m.Flag == MoveFlag.EnPassant ? Piece.Pawn : Piece.Type(_board.Squares[m.To]);
                 int attacker = Piece.Type(_board.Squares[m.From]);
                 scores[i] = 100_000 + victim * 10 - attacker;
             }
             else if (m.Flag == MoveFlag.Promotion)
-            {
-                // 4. Превращения пешек оцениваются сразу после хороших взятий
                 scores[i] = 95_000 + m.PromotionPiece * 10;
-            }
             else if (ply < MaxPly && m.Equals(_killers[ply, 0]))
-            {
                 scores[i] = 90_000;
-            }
             else if (ply < MaxPly && m.Equals(_killers[ply, 1]))
-            {
                 scores[i] = 80_000;
-            }
             else
-            {
                 scores[i] = _history[m.From, m.To];
-            }
         }
         for (int i = 1; i < count; i++)
         {
@@ -414,8 +384,7 @@ public class Search
         _stopSearch = false;
         _timer.Restart();
         Array.Clear(_killers);
-        int[] scores = new int[count];
-        // Итеративное углубление в корне: прогревает TT и отсечения на каждом шаге
+        Span<int> scores = stackalloc int[256];
         for (int d = 1; d <= maxDepth; d++)
         {
             for (int i = 0; i < count; i++)
@@ -425,20 +394,35 @@ public class Search
                 _board.UnmakeMove(moves[i]);
             }
         }
-        var scoredMoves = new List<(Move move, int score)>(count);
-        for (int i = 0; i < count; i++)
-            scoredMoves.Add((moves[i], scores[i]));
-        scoredMoves.Sort((a, b) => b.score.CompareTo(a.score));
-        int topK = Math.Min(3, scoredMoves.Count);
-        int bestScore = scoredMoves[0].score;
-        double[] weights = new double[topK];
+
+        // Сортировка вставками по убыванию оценки прямо на стеке
+        for (int i = 1; i < count; i++)
+        {
+            Move keyMove = moves[i];
+            int keyScore = scores[i];
+            int j = i - 1;
+            while (j >= 0 && scores[j] < keyScore)
+            {
+                moves[j + 1] = moves[j];
+                scores[j + 1] = scores[j];
+                j--;
+            }
+            moves[j + 1] = keyMove;
+            scores[j + 1] = keyScore;
+        }
+
+        int topK = Math.Min(3, count);
+        int bestScore = scores[0];
+        Span<double> weights = stackalloc double[3];
         double sum = 0;
+
         for (int i = 0; i < topK; i++)
         {
-            double diff = (scoredMoves[i].score - bestScore) / 100.0;
+            double diff = (scores[i] - bestScore) / 100.0;
             weights[i] = Math.Exp(Math.Clamp(diff, -10.0, 0.0));
             sum += weights[i];
         }
+
         double roll = rng.NextDouble() * sum;
         double cumulative = 0;
         for (int i = 0; i < topK; i++)
@@ -446,11 +430,37 @@ public class Search
             cumulative += weights[i];
             if (roll <= cumulative)
             {
-                LastScore = scoredMoves[i].score;
-                return scoredMoves[i].move;
+                LastScore = scores[i];
+                return moves[i];
             }
         }
-        LastScore = scoredMoves[0].score;
-        return scoredMoves[0].move;
+
+        LastScore = scores[0];
+        return moves[0];
+
+    }
+    private bool CheckLimits()
+    {
+        if (Nodes >= _nodeLimit || ((++Nodes & 2047) == 0 && _timer.ElapsedMilliseconds >= _timeLimitMs))
+        {
+            _stopSearch = true;
+            return true;
+        }
+        return false;
+    }
+    private bool IsCaptureMove(Move move) =>
+        move.Flag == MoveFlag.EnPassant || _board.Squares[move.To] != Piece.None;
+    private void UpdateCutoffs(Move move, int ply, int depth)
+    {
+        if (ply < MaxPly)
+        {
+            if (!move.Equals(_killers[ply, 0]))
+            {
+                _killers[ply, 1] = _killers[ply, 0];
+                _killers[ply, 0] = move;
+            }
+            int bonus = depth * depth;
+            _history[move.From, move.To] += bonus - _history[move.From, move.To] * Math.Abs(bonus) / 16384;
+        }
     }
 }

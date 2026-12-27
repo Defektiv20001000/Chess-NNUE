@@ -51,51 +51,10 @@ public class Board
             int x = sq & 7;
             int y = sq >> 3;
 
-            var kList = new List<int>(8);
-            foreach (var (dx, dy) in knightDirs)
-            {
-                int nx = x + dx, ny = y + dy;
-                if ((uint)nx < 8 && (uint)ny < 8)
-                    kList.Add((ny << 3) | nx);
-            }
-            KnightTargets[sq] = kList.ToArray();
-
-            var kingList = new List<int>(8);
-            foreach (var (dx, dy) in kingDirs)
-            {
-                int nx = x + dx, ny = y + dy;
-                if ((uint)nx < 8 && (uint)ny < 8)
-                    kingList.Add((ny << 3) | nx);
-            }
-            KingTargets[sq] = kingList.ToArray();
-
-            RookRays[sq] = new int[4][];
-            for (int d = 0; d < 4; d++)
-            {
-                var ray = new List<int>(7);
-                int nx = x + rookDirs[d].dx, ny = y + rookDirs[d].dy;
-                while ((uint)nx < 8 && (uint)ny < 8)
-                {
-                    ray.Add((ny << 3) | nx);
-                    nx += rookDirs[d].dx;
-                    ny += rookDirs[d].dy;
-                }
-                RookRays[sq][d] = ray.ToArray();
-            }
-
-            BishopRays[sq] = new int[4][];
-            for (int d = 0; d < 4; d++)
-            {
-                var ray = new List<int>(7);
-                int nx = x + bishopDirs[d].dx, ny = y + bishopDirs[d].dy;
-                while ((uint)nx < 8 && (uint)ny < 8)
-                {
-                    ray.Add((ny << 3) | nx);
-                    nx += bishopDirs[d].dx;
-                    ny += bishopDirs[d].dy;
-                }
-                BishopRays[sq][d] = ray.ToArray();
-            }
+            KnightTargets[sq] = BuildJumpTargets(x, y, knightDirs);
+            KingTargets[sq] = BuildJumpTargets(x, y, kingDirs);
+            RookRays[sq] = BuildRays(x, y, rookDirs);
+            BishopRays[sq] = BuildRays(x, y, bishopDirs);
         }
     }
 
@@ -143,8 +102,7 @@ public class Board
                 Squares[sq] = piece;
                 if (piece == Piece.King) WhiteKingSq = sq;
                 else if (piece == Piece.BlackKing) BlackKingSq = sq;
-                else if (piece >= Piece.Knight && piece <= Piece.Queen) _whiteNonPawnCount++;
-                else if (piece <= -Piece.Knight && piece >= -Piece.Queen) _blackNonPawnCount++;
+                UpdateNonPawnCount(piece, 1);
                 x++;
             }
         }
@@ -217,8 +175,7 @@ public class Board
         if (captured != Piece.None)
         {
             Hash ^= Zobrist.PieceKeys[captured + 6, to];
-            if (captured >= Piece.Knight && captured <= Piece.Queen) _whiteNonPawnCount--;
-            else if (captured <= -Piece.Knight && captured >= -Piece.Queen) _blackNonPawnCount--;
+            UpdateNonPawnCount(captured, -1);
         }
 
         Squares[from] = Piece.None;
@@ -295,15 +252,11 @@ public class Board
             else _blackNonPawnCount--;
         }
         else
-        {
             movedPiece = Squares[to];
-        }
         int captured = state.CapturedPiece;
         if (captured != Piece.None)
-        {
-            if (captured >= Piece.Knight && captured <= Piece.Queen) _whiteNonPawnCount++;
-            else if (captured <= -Piece.Knight && captured >= -Piece.Queen) _blackNonPawnCount++;
-        }
+            UpdateNonPawnCount(captured, 1);
+
         Squares[from] = movedPiece;
         Squares[to] = captured;
         if (movedPiece == Piece.King) WhiteKingSq = from;
@@ -357,39 +310,12 @@ public class Board
         for (int i = 0; i < kingTargets.Length; i++)
             if (Squares[kingTargets[i]] == enemyKing)
                 return true;
-        // 4. Ладьи и Ферзи (прямые лучи)
-        int enemyRook = byWhite ? Piece.Rook : Piece.BlackRook;
+
+        //Ферзи, ладьи и слоны
         int enemyQueen = byWhite ? Piece.Queen : Piece.BlackQueen;
-        int[][] rRays = RookRays[sq];
-        for (int d = 0; d < 4; d++)
-        {
-            int[] ray = rRays[d];
-            for (int i = 0; i < ray.Length; i++)
-            {
-                int p = Squares[ray[i]];
-                if (p != Piece.None)
-                {
-                    if (p == enemyRook || p == enemyQueen) return true;
-                    break;
-                }
-            }
-        }
-        // 5. Слоны и Ферзи (диагональные лучи)
-        int enemyBishop = byWhite ? Piece.Bishop : Piece.BlackBishop;
-        int[][] bRays = BishopRays[sq];
-        for (int d = 0; d < 4; d++)
-        {
-            int[] ray = bRays[d];
-            for (int i = 0; i < ray.Length; i++)
-            {
-                int p = Squares[ray[i]];
-                if (p != Piece.None)
-                {
-                    if (p == enemyBishop || p == enemyQueen) return true;
-                    break;
-                }
-            }
-        }
+        if (IsAttackedAlongRays(RookRays[sq], byWhite ? Piece.Rook : Piece.BlackRook, enemyQueen)) return true;
+        if (IsAttackedAlongRays(BishopRays[sq], byWhite ? Piece.Bishop : Piece.BlackBishop, enemyQueen)) return true;
+
         return false;
     }
     public bool IsInCheck(bool whiteKing)
@@ -444,56 +370,17 @@ public class Board
                             moves[count++] = new Move(sq, doubleSq, MoveFlag.DoublePawnPush);
                     }
                 }
-                for (int dx = -1; dx <= 1; dx += 2)
-                {
-                    int nx = x + dx;
-                    if ((uint)nx >= 8) continue;
-                    int capSq = ((y + dir) << 3) | nx;
-                    int target = Squares[capSq];
-                    if (target != Piece.None && (white ? target < 0 : target > 0))
-                    {
-                        if (y + dir == promoRank) AddPromotions(moves, ref count, sq, capSq);
-                        else moves[count++] = new Move(sq, capSq);
-                    }
-                    else if (capSq == EnPassantSquare)
-                    {
-                        moves[count++] = new Move(sq, capSq, MoveFlag.EnPassant);
-                    }
-                }
+                AddJumpMoves(moves, ref count, sq, KnightTargets[sq], white, capturesOnly);
             }
             else if (type == Piece.Knight)
             {
                 int[] kTargets = KnightTargets[sq];
-                for (int i = 0; i < kTargets.Length; i++)
-                {
-                    int to = kTargets[i];
-                    int target = Squares[to];
-                    if (target == Piece.None)
-                    {
-                        if (!capturesOnly) moves[count++] = new Move(sq, to);
-                    }
-                    else if (white ? target < 0 : target > 0)
-                    {
-                        moves[count++] = new Move(sq, to);
-                    }
-                }
+                AddJumpMoves(moves, ref count, sq, KnightTargets[sq], white, capturesOnly);
             }
             else if (type == Piece.King)
             {
                 int[] kingTargets = KingTargets[sq];
-                for (int i = 0; i < kingTargets.Length; i++)
-                {
-                    int to = kingTargets[i];
-                    int target = Squares[to];
-                    if (target == Piece.None)
-                    {
-                        if (!capturesOnly) moves[count++] = new Move(sq, to);
-                    }
-                    else if (white ? target < 0 : target > 0)
-                    {
-                        moves[count++] = new Move(sq, to);
-                    }
-                }
+                AddJumpMoves(moves, ref count, sq, KnightTargets[sq], white, capturesOnly);
                 // Рокировка
                 if (!capturesOnly)
                 {
@@ -590,6 +477,73 @@ public class Board
         for (int i = _ply - 2; i >= limit; i -= 2)
             if (_history[i].ZobristHash == Hash)
                 return true;
+        return false;
+    }
+
+    private static int[] BuildJumpTargets(int x, int y, (int dx, int dy)[] dirs)
+    {
+        var list = new List<int>(8);
+        foreach (var (dx, dy) in dirs)
+        {
+            int nx = x + dx, ny = y + dy;
+            if ((uint)nx < 8 && (uint)ny < 8)
+                list.Add((ny << 3) | nx);
+        }
+        return list.ToArray();
+    }
+    private static int[][] BuildRays(int x, int y, (int dx, int dy)[] dirs)
+    {
+        var rays = new int[dirs.Length][];
+        for (int d = 0; d < dirs.Length; d++)
+        {
+            var ray = new List<int>(7);
+            int nx = x + dirs[d].dx, ny = y + dirs[d].dy;
+            while ((uint)nx < 8 && (uint)ny < 8)
+            {
+                ray.Add((ny << 3) | nx);
+                nx += dirs[d].dx;
+                ny += dirs[d].dy;
+            }
+            rays[d] = ray.ToArray();
+        }
+        return rays;
+    }
+    private void UpdateNonPawnCount(int piece, int delta)
+    {
+        if (piece >= Piece.Knight && piece <= Piece.Queen) _whiteNonPawnCount += delta;
+        else if (piece <= -Piece.Knight && piece >= -Piece.Queen) _blackNonPawnCount += delta;
+    }
+    private void AddJumpMoves(Span<Move> moves, ref int count, int from, int[] targets, bool white, bool capturesOnly)
+    {
+        for (int i = 0; i < targets.Length; i++)
+        {
+            int to = targets[i];
+            int target = Squares[to];
+            if (target == Piece.None)
+            {
+                if (!capturesOnly) moves[count++] = new Move(from, to);
+            }
+            else if (white ? target < 0 : target > 0)
+            {
+                moves[count++] = new Move(from, to);
+            }
+        }
+    }
+    private bool IsAttackedAlongRays(int[][] rays, int slider1, int slider2)
+    {
+        for (int d = 0; d < 4; d++)
+        {
+            int[] ray = rays[d];
+            for (int i = 0; i < ray.Length; i++)
+            {
+                int p = Squares[ray[i]];
+                if (p != Piece.None)
+                {
+                    if (p == slider1 || p == slider2) return true;
+                    break;
+                }
+            }
+        }
         return false;
     }
 }
